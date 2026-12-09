@@ -462,3 +462,176 @@ INSERT INTO order_items (item_id, order_id, product_id, quantity, unit_price) VA
   (245, 110, 12, 1, 1799),
   (246, 110, 6, 1, 499);
 
+-- ---------------------------------------------------------------------
+-- 3. REPORTING VIEW (reusable revenue per order; cancelled excluded)
+-- ---------------------------------------------------------------------
+CREATE VIEW vw_order_revenue AS
+SELECT  o.order_id,
+        o.customer_id,
+        o.order_date,
+        SUM(oi.quantity * oi.unit_price) AS order_revenue
+FROM    orders o
+JOIN    order_items oi ON oi.order_id = o.order_id
+WHERE   o.status <> 'Cancelled'
+GROUP BY o.order_id, o.customer_id, o.order_date;
+
+-- ---------------------------------------------------------------------
+-- 4. ANALYSIS QUERIES
+-- ---------------------------------------------------------------------
+
+-- Q1. Monthly revenue and order count (JOIN + GROUP BY + aggregates)
+--     MySQL: DATE_FORMAT(order_date,'%Y-%m') | PostgreSQL: TO_CHAR(order_date,'YYYY-MM')
+SELECT  strftime('%Y-%m', order_date)  AS month,
+        COUNT(*)                        AS orders,
+        ROUND(SUM(order_revenue), 2)    AS revenue,
+        ROUND(AVG(order_revenue), 2)    AS avg_order_value
+FROM    vw_order_revenue
+GROUP BY month
+ORDER BY month;
+
+-- Q2. Month-over-month revenue growth (CTE + LAG window function)
+WITH monthly AS (
+    SELECT strftime('%Y-%m', order_date) AS month,
+           SUM(order_revenue)            AS revenue
+    FROM   vw_order_revenue
+    GROUP  BY month
+)
+SELECT  month,
+        ROUND(revenue, 2) AS revenue,
+        ROUND(LAG(revenue) OVER (ORDER BY month), 2) AS prev_month,
+        ROUND(100.0 * (revenue - LAG(revenue) OVER (ORDER BY month))
+              / LAG(revenue) OVER (ORDER BY month), 1) AS growth_pct
+FROM    monthly
+ORDER BY month;
+
+-- Q3. Running (cumulative) revenue (window SUM with frame)
+WITH monthly AS (
+    SELECT strftime('%Y-%m', order_date) AS month,
+           SUM(order_revenue)            AS revenue
+    FROM   vw_order_revenue
+    GROUP  BY month
+)
+SELECT  month,
+        ROUND(revenue, 2) AS revenue,
+        ROUND(SUM(revenue) OVER (ORDER BY month
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 2) AS cumulative_revenue
+FROM    monthly
+ORDER BY month;
+
+-- Q4. Top 3 products in each category (RANK partitioned by category)
+WITH product_sales AS (
+    SELECT  p.category,
+            p.product_name,
+            SUM(oi.quantity)                    AS units_sold,
+            SUM(oi.quantity * oi.unit_price)    AS revenue
+    FROM    order_items oi
+    JOIN    orders   o ON o.order_id   = oi.order_id AND o.status <> 'Cancelled'
+    JOIN    products p ON p.product_id = oi.product_id
+    GROUP BY p.category, p.product_name
+),
+ranked AS (
+    SELECT *, RANK() OVER (PARTITION BY category ORDER BY revenue DESC) AS rnk
+    FROM   product_sales
+)
+SELECT category, rnk, product_name, units_sold, ROUND(revenue, 2) AS revenue
+FROM   ranked
+WHERE  rnk <= 3
+ORDER BY category, rnk;
+
+-- Q5. Top 5 customers by lifetime value (multi-table JOIN + aggregation)
+SELECT  c.customer_id,
+        c.full_name,
+        c.city,
+        COUNT(r.order_id)            AS orders,
+        ROUND(SUM(r.order_revenue),2) AS lifetime_value
+FROM    customers c
+JOIN    vw_order_revenue r ON r.customer_id = c.customer_id
+GROUP BY c.customer_id, c.full_name, c.city
+ORDER BY lifetime_value DESC
+LIMIT 5;
+
+-- Q6. Customers who never placed an order (LEFT JOIN ... IS NULL anti-join)
+SELECT  c.customer_id, c.full_name, c.city, c.signup_date
+FROM    customers c
+LEFT JOIN orders o ON o.customer_id = c.customer_id
+WHERE   o.order_id IS NULL
+ORDER BY c.customer_id;
+
+-- Q7. Orders above the overall average order value (scalar subquery)
+SELECT  order_id, customer_id, order_date, ROUND(order_revenue, 2) AS order_revenue
+FROM    vw_order_revenue
+WHERE   order_revenue > (SELECT AVG(order_revenue) FROM vw_order_revenue)
+ORDER BY order_revenue DESC
+LIMIT 10;
+
+-- Q8. Repeat vs one-time buyers (CASE + nested aggregation)
+WITH per_customer AS (
+    SELECT customer_id, COUNT(*) AS orders, SUM(order_revenue) AS revenue
+    FROM   vw_order_revenue
+    GROUP  BY customer_id
+)
+SELECT  CASE WHEN orders = 1 THEN 'One-time' ELSE 'Repeat' END AS buyer_type,
+        COUNT(*)                          AS customers,
+        ROUND(SUM(revenue), 2)            AS total_revenue,
+        ROUND(100.0 * SUM(revenue) / (SELECT SUM(revenue) FROM per_customer), 1) AS revenue_share_pct
+FROM    per_customer
+GROUP BY buyer_type;
+
+-- Q9. Customer value tiers using NTILE (quartile segmentation)
+WITH per_customer AS (
+    SELECT customer_id, SUM(order_revenue) AS revenue
+    FROM   vw_order_revenue
+    GROUP  BY customer_id
+),
+tiered AS (
+    SELECT customer_id, revenue,
+           NTILE(4) OVER (ORDER BY revenue DESC) AS quartile
+    FROM   per_customer
+)
+SELECT  CASE quartile WHEN 1 THEN 'Platinum' WHEN 2 THEN 'Gold'
+                      WHEN 3 THEN 'Silver'   ELSE 'Bronze' END AS tier,
+        COUNT(*)                     AS customers,
+        ROUND(MIN(revenue), 2)       AS min_spend,
+        ROUND(MAX(revenue), 2)       AS max_spend,
+        ROUND(SUM(revenue), 2)       AS total_spend
+FROM    tiered
+GROUP BY quartile
+ORDER BY quartile;
+
+-- Q10. Revenue by state with share of total (JOIN + window over aggregate)
+SELECT  c.state,
+        ROUND(SUM(r.order_revenue), 2) AS revenue,
+        ROUND(100.0 * SUM(r.order_revenue) / SUM(SUM(r.order_revenue)) OVER (), 1) AS share_pct
+FROM    vw_order_revenue r
+JOIN    customers c ON c.customer_id = r.customer_id
+GROUP BY c.state
+ORDER BY revenue DESC;
+
+-- Q11. Cancellation rate by category (conditional aggregation)
+SELECT  p.category,
+        COUNT(DISTINCT o.order_id) AS orders,
+        COUNT(DISTINCT CASE WHEN o.status = 'Cancelled' THEN o.order_id END) AS cancelled,
+        ROUND(100.0 * COUNT(DISTINCT CASE WHEN o.status = 'Cancelled' THEN o.order_id END)
+              / COUNT(DISTINCT o.order_id), 1) AS cancel_rate_pct
+FROM    orders o
+JOIN    order_items oi ON oi.order_id = o.order_id
+JOIN    products p     ON p.product_id = oi.product_id
+GROUP BY p.category
+ORDER BY cancel_rate_pct DESC;
+
+-- Q12. Days between a customer's consecutive orders (LAG + date arithmetic)
+--      MySQL: DATEDIFF(order_date, prev_date) | PostgreSQL: order_date - prev_date
+WITH ordered AS (
+    SELECT customer_id, order_date,
+           LAG(order_date) OVER (PARTITION BY customer_id ORDER BY order_date) AS prev_date
+    FROM   orders
+    WHERE  status <> 'Cancelled'
+)
+SELECT  customer_id,
+        COUNT(prev_date)                                           AS repeat_orders,
+        ROUND(AVG(julianday(order_date) - julianday(prev_date)),1) AS avg_days_between_orders
+FROM    ordered
+WHERE   prev_date IS NOT NULL
+GROUP BY customer_id
+HAVING  COUNT(prev_date) >= 3
+ORDER BY avg_days_between_orders;
